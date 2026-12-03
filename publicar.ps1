@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $gh = 'C:\Program Files\GitHub CLI\gh.exe'
 $git = 'C:\Program Files\Git\cmd\git.exe'
+$env:PATH = "C:\Program Files\Git\cmd;$env:PATH"   # gh necesita encontrar git
 
 $ver = (Select-String -Path app\build.gradle.kts -Pattern 'versionName = "(.+)"').Matches[0].Groups[1].Value
 if (& $gh release view "v$ver" 2>$null) { throw "La versión v$ver ya existe: sube versionCode/versionName." }
