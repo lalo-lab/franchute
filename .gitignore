@@ -1,0 +1,13 @@
+.gradle/
+build/
+app/build/
+app/.cxx/
+local.properties
+pc-test/
+*.apk
+*.gguf
+.kotlin/
+salida/
+*.bak
+*.keystore
+*.jks
