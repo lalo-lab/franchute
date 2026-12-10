@@ -1,4 +1,4 @@
-plugins {
+﻿plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
     id("org.jetbrains.kotlin.plugin.serialization")
@@ -13,9 +13,9 @@ android {
         applicationId = "com.franchute.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.5.0"
-        // Pixel = arm64. Con -Pemu también se compila x86_64 para probar en el emulador del PC.
+        versionCode = 8
+        versionName = "0.5.1"
+        // Pixel = arm64. Con -Pemu tambiÃ©n se compila x86_64 para probar en el emulador del PC.
         ndk { abiFilters += if (project.hasProperty("emu")) listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a") }
         externalNativeBuild {
             cmake {
@@ -48,7 +48,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures { compose = true }
-    // libonnxruntime.so viene en el AAR de sherpa y también se enlaza desde CMake (franchute_pron): es el mismo archivo.
+    // libonnxruntime.so viene en el AAR de sherpa y tambiÃ©n se enlaza desde CMake (franchute_pron): es el mismo archivo.
     packaging { jniLibs { useLegacyPackaging = true; pickFirsts += "**/libonnxruntime.so" } }
 }
 

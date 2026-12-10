@@ -100,6 +100,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private var systemPrompt = ""
     private var genJob: Job? = null
+    private var currentGen: java.util.concurrent.atomic.AtomicBoolean? = null
     @Volatile private var cancelGen = false
     private val sessionStart = System.currentTimeMillis()
 
@@ -151,7 +152,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         updateProgress = 0f
-        viewModelScope.launch {
+        viewModelScope.launch(guard) {
             try {
                 Updater.downloadAndInstall(ctx, u) { p -> viewModelScope.launch(Dispatchers.Main) { updateProgress = p } }
                 AppLog.i("actualizar", "APK ${u.version} bajado, instalando")
@@ -203,7 +204,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun prepare() {
         phase = Phase.DOWNLOADING
-        viewModelScope.launch {
+        viewModelScope.launch(guard) {
             try {
                 // El cerebro que no está en uso se conserva (se puede volver a elegir sin bajarlo).
                 withContext(Dispatchers.IO) { store.removeExcept(neededFiles() + ModelCatalog.llmFast + ModelCatalog.llmSmart) }
@@ -215,8 +216,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 loadEngines()
                 phase = Phase.READY
                 startSession()
-            } catch (e: Exception) {
-                error = (e.message ?: e.toString()) + "\n\nRevisa la conexión a internet y vuelve a intentar."
+            } catch (e: Throwable) {   // también errores nativos y falta de memoria
+                AppLog.e("app", "Falló la preparación en fase $phase", e)
+                val net = phase == Phase.DOWNLOADING
+                error = (e.message ?: e.toString()) +
+                    if (net) "\n\nRevisa la conexión a internet y vuelve a intentar." else "\n\nNo se pudieron cargar los modelos. Cierra otras apps y vuelve a intentar; si se repite, toca 🐞."
                 phase = Phase.ERROR
             }
         }
@@ -286,17 +290,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val prompt = TutorPrompt.build(systemPrompt, TutorPrompt.fit(profile.history, 7000))
         cancelGen = false
         thinking = true
-        genJob = viewModelScope.launch {
+        // Cada respuesta tiene su propia bandera: una respuesta vieja que aún corre se corta sola
+        val mine = java.util.concurrent.atomic.AtomicBoolean(true)
+        currentGen?.set(false); currentGen = mine
+        val engine = llm ?: return
+        genJob = viewModelScope.launch(guard) {
             val raw = StringBuilder()
-            withContext(Dispatchers.Default) {
-                llm!!.generate(prompt, maxTokens = 160, temperature = 0.6f) { chunk ->
-                    raw.append(chunk)
-                    val events = parser.feed(chunk)
-                    val shown = TutorParser.display(raw.toString())
-                    viewModelScope.launch(Dispatchers.Main) { thinking = false; reply.text = shown; handle(events, reply) }
-                    !cancelGen && !raw.contains("<turn|>") && !raw.contains("<|turn>")
+            val t0 = System.currentTimeMillis()
+            try {
+                withContext(Dispatchers.Default) {
+                    engine.generate(prompt, maxTokens = 160, temperature = 0.6f) { chunk ->
+                        raw.append(chunk)
+                        val events = parser.feed(chunk)
+                        val shown = TutorParser.display(raw.toString())
+                        if (mine.get()) viewModelScope.launch(Dispatchers.Main) { thinking = false; reply.text = shown; handle(events, reply) }
+                        mine.get() && !cancelGen && !raw.contains("<turn|>") && !raw.contains("<|turn>")
+                    }
                 }
-            }
+            } finally { thinking = false }
+            AppLog.i("cerebro", "Respuesta en ${System.currentTimeMillis() - t0} ms, ${raw.length} caracteres")
+            if (!mine.get()) return@launch
             val end = parser.finish()
             handle(end, reply)
             val clean = raw.toString().substringBefore("<turn|>").substringBefore("<|turn>").trim()
