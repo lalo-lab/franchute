@@ -54,13 +54,13 @@ object ModelCatalog {
     )
 
     /** Oído de fonemas para corregir la pronunciación (wav2vec2 espeak de Meta, Apache-2.0, exportado a ONNX). */
+    // Versión int8 (339 MB, cuantizada en el PC desde el modelo de Meta): menos memoria y más rápida que la fp16 de 606 MB.
+    private const val OWN = "https://github.com/lalo-lab/franchute/releases/download/modelos-1"
     val phonemes = ModelFile(
-        "phonemes", "Oído de pronunciación (fonemas)",
-        "$HF/sadda-speech/wav2vec2-espeak-ctc/resolve/main/model.onnx", 606,
+        "phonemes-int8", "Oído de pronunciación (fonemas)", "$OWN/fonemas-int8.onnx", 339,
     )
     val phonemeVocab = ModelFile(
-        "phonemes-vocab", "Lista de sonidos",
-        "$HF/sadda-speech/wav2vec2-espeak-ctc/resolve/main/vocab.json", 1,
+        "phonemes-vocab", "Lista de sonidos", "$OWN/vocab.json", 1,
     )
 
     val vad = ModelFile("vad", "Detector de voz", "$SHERPA/asr-models/silero_vad.onnx", 2)

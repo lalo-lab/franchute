@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.franchute.app.AppViewModel
 import com.franchute.app.PronDrill
+import com.franchute.app.Mic
 import com.franchute.app.Phase
 import com.franchute.app.UiMessage
 import com.franchute.app.models.ModelCatalog
@@ -49,6 +50,7 @@ fun App(vm: AppViewModel) {
                 Phase.ERROR -> ErrorScreen(vm)
                 Phase.READY -> ChatScreen(vm)
             }
+            if (vm.phase != Phase.READY) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopEnd) { ReportButton(vm, Color.Gray) }
         }
         UpdateDialogs(vm)
     }
@@ -130,6 +132,7 @@ fun ChatScreen(vm: AppViewModel) {
                 LinearProgressIndicator(progress = { p.unitMastery() }, color = Color.White, trackColor = Color.White.copy(alpha = 0.3f),
                     modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
             }
+            ReportButton(vm)
             Box {
                 IconButton({ menu = true }) { Icon(Icons.Default.MoreVert, "Menú", tint = Color.White) }
                 DropdownMenu(menu, { menu = false }) {
@@ -179,6 +182,7 @@ fun ChatPanel(vm: AppViewModel, modifier: Modifier) {
             items(vm.messages) { MessageBubble(it) }
             if (vm.thinking) item { Text("pensando…", color = Color.Gray, modifier = Modifier.padding(8.dp)) }
         }
+        NoticeBar(vm)
         vm.pronOffer?.let { w ->
             Button({ vm.startDrill(w) }, Modifier.fillMaxWidth().padding(horizontal = 10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Green)) {
@@ -200,16 +204,59 @@ fun ChatPanel(vm: AppViewModel, modifier: Modifier) {
     }
 }
 
+/**
+ * Botón del micrófono con estados que no se confunden:
+ * azul 🎤 = toca para hablar · ROJO con segundos = grabando, toca para terminar ·
+ * gris con ruedita = entendiendo/preparando (espera).
+ */
 @Composable
-fun MicButton(vm: AppViewModel) {
+fun MicButton(vm: AppViewModel, big: Boolean = false) {
     val level by vm.micLevel.collectAsState()
-    val size = 56.dp + (if (vm.listening) (level * 14).dp else 0.dp)
-    Box(Modifier.size(70.dp), contentAlignment = Alignment.Center) {
-        FloatingActionButton({ vm.micTap() }, Modifier.size(size), shape = CircleShape,
-            containerColor = if (vm.listening) Red else Blue, contentColor = Color.White) {
-            Icon(if (vm.listening) Icons.Default.Stop else Icons.Default.Mic, "Hablar")
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val state = vm.mic
+    val base = if (big) 76.dp else 60.dp
+    val size = base + (if (state == Mic.RECORDING) (level * 12).dp else 0.dp)
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(base + 14.dp), contentAlignment = Alignment.Center) {
+            FloatingActionButton({
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                vm.micTap()
+            }, Modifier.size(size), shape = CircleShape,
+                containerColor = when (state) { Mic.RECORDING -> Red; Mic.IDLE -> Blue; else -> Color(0xFF9E9E9E) },
+                contentColor = Color.White) {
+                when (state) {
+                    Mic.RECORDING -> Text("■ ${vm.recordSeconds}s", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Mic.IDLE -> Icon(Icons.Default.Mic, "Hablar", Modifier.size(if (big) 36.dp else 28.dp))
+                    else -> CircularProgressIndicator(Modifier.size(26.dp), color = Color.White, strokeWidth = 3.dp)
+                }
+            }
         }
+        Text(when (state) {
+            Mic.IDLE -> "Toca para hablar"
+            Mic.RECORDING -> "GRABANDO · toca para terminar"
+            Mic.PROCESSING -> "Entendiendo…"
+            Mic.PREPARING -> "Preparando…"
+        }, fontSize = 11.sp, fontWeight = if (state == Mic.RECORDING) FontWeight.Bold else FontWeight.Normal,
+            color = if (state == Mic.RECORDING) Red else Color.Gray)
     }
+}
+
+/** Aviso corto arriba del teclado (se cierra tocándolo). */
+@Composable
+fun NoticeBar(vm: AppViewModel) {
+    val n = vm.notice ?: return
+    LaunchedEffect(n) { kotlinx.coroutines.delay(6000); if (vm.notice == n) vm.notice = null }
+    Box(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp).clip(RoundedCornerShape(10.dp))
+        .background(Color(0xFF37474F)).clickable { vm.notice = null }.padding(10.dp)) {
+        Text(n, color = Color.White, fontSize = 14.sp)
+    }
+}
+
+/** Botón 🐞: arma el reporte (registro + por qué se cerró antes) y abre Compartir. */
+@Composable
+fun ReportButton(vm: AppViewModel, tint: Color = Color.White) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    IconButton({ vm.shareReport(ctx) }) { Text("🐞", fontSize = 20.sp, color = tint) }
 }
 
 @Composable
@@ -301,9 +348,11 @@ fun PronPanel(vm: AppViewModel, modifier: Modifier) {
             }
         }
         d.tip?.let { Card(colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3E0))) { Text("💡 $it", Modifier.padding(12.dp), fontSize = 15.sp) } }
+        NoticeBar(vm)
         if (!d.finished) {
-            Text(if (d.busy) "Un momento…" else "Toca el micrófono y di la frase (${d.attempts.size + 1} de 3)", color = Color.Gray, fontSize = 14.sp)
-            MicButton(vm)
+            Text("Intento ${d.attempts.size + 1} de 3: toca el micrófono, di la frase y toca otra vez para terminar",
+                color = Color.Gray, fontSize = 14.sp, textAlign = TextAlign.Center)
+            MicButton(vm, big = true)
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedButton({ vm.drillAgain() }) { Text("Otra vez") }

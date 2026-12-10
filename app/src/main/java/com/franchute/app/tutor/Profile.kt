@@ -72,13 +72,39 @@ data class Profile(
 class ProfileStore(private val file: File) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-    fun load(): Profile = runCatching { json.decodeFromString<Profile>(file.readText()) }.getOrElse { Profile() }
+    private val backup = File(file.parentFile, file.name + ".respaldo")
 
-    fun save(p: Profile) {
+    /**
+     * Carga el progreso. Si el archivo está dañado prueba el respaldo; si tampoco sirve, guarda una copia
+     * del archivo dañado (nunca se sobrescribe el progreso sin dejar copia).
+     */
+    fun load(): Profile {
+        for (f in listOf(file, backup)) {
+            if (!f.exists()) continue
+            val p = runCatching { json.decodeFromString<Profile>(f.readText()) }.getOrNull()
+            if (p != null) return p
+            runCatching { f.copyTo(File(f.parentFile, f.name + ".danado-" + System.currentTimeMillis()), overwrite = false) }
+        }
+        return Profile()
+    }
+
+    /** Convierte el perfil a texto (llamar en el hilo principal: ahí se modifica el perfil). */
+    fun encode(p: Profile): String {
         // Guardamos solo las últimas 60 líneas de chat
         if (p.history.size > 60) p.history = p.history.takeLast(60).toMutableList()
+        return json.encodeToString(Profile.serializer(), p)
+    }
+
+    @Synchronized
+    fun save(p: Profile) = write(encode(p), p.name.isNotBlank())
+
+    /** Escribe de forma segura: archivo temporal + respaldo del anterior. */
+    @Synchronized
+    fun write(text: String, hasName: Boolean) {
+        if (!hasName && file.exists()) return   // nunca pisar un progreso real con un perfil vacío
         val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeText(json.encodeToString(Profile.serializer(), p))
-        tmp.renameTo(file)
+        tmp.writeText(text)
+        if (file.exists()) file.copyTo(backup, overwrite = true)
+        if (!tmp.renameTo(file)) { file.writeText(text); tmp.delete() }
     }
 }

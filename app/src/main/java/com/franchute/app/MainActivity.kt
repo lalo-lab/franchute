@@ -16,12 +16,16 @@ class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        AppLog.init(this)   // antes que todo: así queda registrado cualquier fallo
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         // Pantalla encendida durante la clase
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            registerForActivityResult(ActivityResultContracts.RequestPermission()) { }.launch(Manifest.permission.RECORD_AUDIO)
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                AppLog.i("permiso", "Micrófono ${if (ok) "concedido" else "NEGADO"}")
+                if (!ok) vm.notice = "Sin permiso de micrófono no puedo oírte. Actívalo en Ajustes → Apps → Franchute → Permisos."
+            }.launch(Manifest.permission.RECORD_AUDIO)
         }
         setContent { App(vm) }
     }

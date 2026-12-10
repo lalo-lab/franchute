@@ -13,8 +13,8 @@ android {
         applicationId = "com.franchute.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.4.1"
+        versionCode = 7
+        versionName = "0.5.0"
         // Pixel = arm64. Con -Pemu también se compila x86_64 para probar en el emulador del PC.
         ndk { abiFilters += if (project.hasProperty("emu")) listOf("arm64-v8a", "x86_64") else listOf("arm64-v8a") }
         externalNativeBuild {

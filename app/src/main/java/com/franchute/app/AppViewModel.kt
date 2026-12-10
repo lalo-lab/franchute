@@ -13,6 +13,8 @@ import com.franchute.app.models.ModelCatalog
 import com.franchute.app.models.ModelFile
 import com.franchute.app.models.ModelStore
 import com.franchute.app.speech.Listener
+import com.franchute.app.speech.MicException
+import com.franchute.app.speech.WhisperFiles
 import com.franchute.app.speech.PhonemeModel
 import com.franchute.app.speech.Pron
 import com.franchute.app.speech.PronAttempt
@@ -26,7 +28,9 @@ import com.franchute.app.tutor.TutorEvent
 import com.franchute.app.tutor.TutorParser
 import com.franchute.app.tutor.TutorPrompt
 import com.franchute.app.tutor.Word
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,6 +38,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.Normalizer
+
+/** Micrófono: libre, preparando (cargando modelo), grabando o entendiendo (transcribiendo/analizando). */
+enum class Mic { IDLE, PREPARING, RECORDING, PROCESSING }
 
 enum class Phase { SETUP, DOWNLOADING, LOADING, READY, ERROR }
 
@@ -71,7 +78,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     val messages = mutableStateListOf<UiMessage>()
     var thinking by mutableStateOf(false); private set
-    var listening by mutableStateOf(false); private set
+    /** Estado del micrófono: siempre se sabe si está grabando, procesando o libre. */
+    var mic by mutableStateOf(Mic.IDLE); private set
+    var recordSeconds by mutableStateOf(0); private set
+    val listening get() = mic == Mic.RECORDING
+    /** Aviso corto en pantalla (errores del micrófono, etc.). */
+    var notice by mutableStateOf<String?>(null)
+    /** Ningún error en segundo plano debe cerrar la app: se anota y se avisa. */
+    private val guard = CoroutineExceptionHandler { _, e ->
+        AppLog.e("app", "Error atrapado", e)
+        mic = Mic.IDLE
+        notice = "Algo falló (${e.javaClass.simpleName}). Si se repite, toca 🐞 y envía el reporte."
+    }
     var bigImage by mutableStateOf<String?>(null); private set
 
     private var llm: LlmEngine? = null
@@ -90,15 +108,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var updateProgress by mutableStateOf<Float?>(null); private set
     var updateMsg by mutableStateOf<String?>(null)
 
+    /**
+     * Al abrir la app (y desde el menú) se busca versión nueva. Al abrir, si la hay, se baja e instala sola;
+     * el progreso del alumno no se toca (vive en archivos que la actualización conserva).
+     */
     fun checkUpdate(manual: Boolean = false) {
-        viewModelScope.launch {
+        viewModelScope.launch(guard) {
             val u = Updater.check(getApplication())
+            AppLog.i("actualizar", "Actual ${Updater.currentVersion(getApplication())}, publicada: ${u?.version ?: "(ninguna nueva)"}")
             update = u
-            if (manual && u == null) updateMsg = "Ya tienes la última versión (${Updater.currentVersion(getApplication())})."
+            if (u == null) { if (manual) updateMsg = "Ya tienes la última versión (${Updater.currentVersion(getApplication())})."; return@launch }
+            saveProfile()
+            if (getApplication<Application>().packageManager.canRequestPackageInstalls()) installUpdate()
         }
     }
 
     fun dismissUpdate() { update = null }
+
+    /** Botón 🐞: reporte con el estado actual + registro. No incluye el nombre ni las conversaciones. */
+    fun shareReport(ctx: android.content.Context) {
+        AppLog.i("reporte", "Usuario pidió reporte")
+        val models = runCatching {
+            store.root.listFiles()?.sortedBy { it.name }?.joinToString(", ") { f ->
+                "${f.name} ${(if (f.isDirectory) f.walkTopDown().filter { it.isFile }.sumOf { it.length() } else f.length()) shr 20} MB"
+            }
+        }.getOrDefault("?")
+        val extra = "Estado: fase=$phase, micrófono=$mic, idioma mic=${profile.micLang}, ejercicio=${drill?.target ?: "-"}, " +
+            "práctica=${practice != null}, pensando=$thinking, voz=${profile.voiceId}, cerebro=${if (profile.smartModel) "E4B" else "E2B"}\n" +
+            "Progreso: unidad ${profile.unitIndex + 1}, palabras vistas ${profile.words.size}, sesiones ${profile.sessions}, minutos ${profile.minutes}\n" +
+            "Modelos: $models"
+        AppLog.share(ctx, extra)
+    }
 
     fun installUpdate() {
         val u = update ?: return
@@ -114,9 +154,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 Updater.downloadAndInstall(ctx, u) { p -> viewModelScope.launch(Dispatchers.Main) { updateProgress = p } }
-                update = null
+                AppLog.i("actualizar", "APK ${u.version} bajado, instalando")
             } catch (e: Exception) {
+                AppLog.e("actualizar", "Falló la descarga", e)
                 updateMsg = "No se pudo bajar la actualización: ${e.message}"
+                update = null
             } finally { updateProgress = null }
         }
     }
@@ -191,17 +233,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (listener == null) {
             val w = ModelCatalog.whisper
             listener = Listener(
-                encoder = store.find(w) { it.name.endsWith("encoder.int8.onnx") }!!.absolutePath,
-                decoder = store.find(w) { it.name.endsWith("decoder.int8.onnx") }!!.absolutePath,
-                tokens = store.find(w) { it.name.endsWith("tokens.txt") }!!.absolutePath,
+                WhisperFiles(
+                    encoder = store.find(w) { it.name.endsWith("encoder.int8.onnx") }!!.absolutePath,
+                    decoder = store.find(w) { it.name.endsWith("decoder.int8.onnx") }!!.absolutePath,
+                    tokens = store.find(w) { it.name.endsWith("tokens.txt") }!!.absolutePath,
+                ),
+                parakeetDir = store.dir(ModelCatalog.parakeet),
                 vadModel = store.path(ModelCatalog.vad).absolutePath,
-                spanishDir = store.dir(ModelCatalog.parakeet),
             )
         }
         if (llm == null) {
             val m = if (profile.smartModel) ModelCatalog.llmSmart else ModelCatalog.llmFast
+            val t = System.currentTimeMillis()
             llm = LlmEngine.load(store.path(m).absolutePath, nCtx = 4096)
+            AppLog.i("cerebro", "Cargado ${m.id} en ${System.currentTimeMillis() - t} ms · ${AppLog.memory(getApplication())}")
         }
+        listener?.preload(profile.micLang)
+        AppLog.i("app", "Motores listos · ${AppLog.memory(getApplication())}")
     }
 
     // ───────────── Conversación ─────────────
@@ -287,42 +335,76 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopSpeaking() { speaker?.stopNow(); cancelGen = true }
 
-    /** Botón de micrófono: escucha, transcribe y envía. Si está escuchando, lo detiene. */
+    /**
+     * Botón de micrófono. Libre → graba. Grabando → termina y transcribe.
+     * Mientras prepara o entiende, el botón no hace nada (y lo dice), para que nunca quede en un estado raro.
+     */
     fun micTap() {
-        val l = listener ?: return
-        if (listening) { l.stop(); return }
+        when (mic) {
+            Mic.RECORDING -> { AppLog.i("mic", "Usuario toca: terminar"); listener?.stop(); return }
+            Mic.PREPARING -> { notice = "Un momento: estoy preparando el ejercicio."; return }
+            Mic.PROCESSING -> { notice = "Un momento: estoy entendiendo lo que dijiste."; return }
+            Mic.IDLE -> {}
+        }
+        val l = listener ?: run { notice = "El oído todavía se está cargando."; return }
         if (drill != null) { drillListen(); return }
         stopSpeaking()
-        listening = true
-        viewModelScope.launch {
-            // Nunca autodetección: Whisper confunde el francés de principiante con inglés o japonés
-            val lang = if (practice != null) "fr" else profile.micLang
-            val heard = try { l.listen(language = lang) } finally { listening = false }
-            if (heard == null || heard.text.isBlank()) return@launch
+        // Nunca autodetección: Whisper confunde el francés de principiante con inglés o japonés
+        val lang = if (practice != null) "fr" else profile.micLang
+        viewModelScope.launch(guard) {
+            val audio = recordWithTimer(l, maxSeconds = 30, endSilenceMs = 1200) ?: return@launch
+            mic = Mic.PROCESSING
+            val heard = try { withContext(Dispatchers.Default) { l.transcribe(audio, lang) } } finally { mic = Mic.IDLE }
+            if (heard.text.isBlank()) { notice = "No entendí nada. Intenta otra vez, más cerca del teléfono."; return@launch }
             if (practice != null) checkPractice(heard.text) else send(heard.text)
+        }
+    }
+
+    /** Graba mostrando el contador de segundos. Devuelve null si no hubo voz o falló (y lo avisa). */
+    private suspend fun recordWithTimer(l: Listener, maxSeconds: Int, endSilenceMs: Int): FloatArray? {
+        mic = Mic.RECORDING; recordSeconds = 0
+        val ticker = viewModelScope.launch { while (true) { delay(1000); recordSeconds++ } }
+        return try {
+            l.record(maxSeconds = maxSeconds, endSilenceMs = endSilenceMs).also {
+                if (it == null) notice = "No te escuché. Toca el micrófono y habla."
+            }
+        } catch (e: MicException) {
+            AppLog.e("mic", e.message ?: "error", e); notice = e.message; null
+        } finally {
+            ticker.cancel()
+            if (mic == Mic.RECORDING) mic = Mic.IDLE
         }
     }
 
     // ───────────── Pronunciación: 3 intentos ─────────────
 
     fun startDrill(target: String) {
+        if (mic != Mic.IDLE) { notice = "Espera a que termine el micrófono."; return }
         stopSpeaking()
         pronOffer = null
         val d = PronDrill(target)
         drill = d
-        d.busy = true
+        AppLog.i("pron", "Ejercicio: «$target»")
+        mic = Mic.PREPARING
         speaker?.say("es", "Escucha y repite tres veces.")
         speaker?.say("fr", target)
-        viewModelScope.launch {
+        viewModelScope.launch(guard) {
             try {
                 withContext(Dispatchers.Default) {
-                    if (phonemes == null) phonemes = PhonemeModel(store.path(ModelCatalog.phonemes), store.path(ModelCatalog.phonemeVocab))
+                    if (phonemes == null) {
+                        listener?.unload()   // libera memoria: el oído de conversación no se usa en el ejercicio
+                        val t = System.currentTimeMillis()
+                        phonemes = PhonemeModel(store.path(ModelCatalog.phonemes), store.path(ModelCatalog.phonemeVocab))
+                        AppLog.i("pron", "Modelo de fonemas cargado en ${System.currentTimeMillis() - t} ms · ${AppLog.memory(getApplication())}")
+                    }
                     d.ref = phonemes!!.phones(speaker!!.synth16k("fr", target))
+                    AppLog.i("pron", "Referencia: ${d.ref!!.joinToString("")}")
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                AppLog.e("pron", "No se pudo preparar", e)
                 drill = null
-                speaker?.say("es", "No pude preparar el ejercicio de pronunciación.")
-            } finally { d.busy = false }
+                notice = "No pude preparar el ejercicio de pronunciación."
+            } finally { if (mic == Mic.PREPARING) mic = Mic.IDLE }
         }
     }
 
@@ -331,16 +413,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun drillListen() {
         val d = drill ?: return
         val l = listener ?: return
-        if (d.busy || d.finished || d.ref == null) return
+        if (d.finished) return
+        if (d.ref == null) { notice = "Un momento: estoy preparando el ejercicio."; return }
         stopSpeaking()
-        listening = true
-        viewModelScope.launch {
-            val audio = try { l.record(maxSeconds = 8, endSilenceMs = 800) } finally { listening = false }
-            if (audio == null) { speaker?.say("es", "No te escuché. Toca el micrófono y repite."); return@launch }
-            d.busy = true
-            val a = withContext(Dispatchers.Default) { Pron.compare(d.ref!!, phonemes!!.phones(audio)) }
+        viewModelScope.launch(guard) {
+            val audio = recordWithTimer(l, maxSeconds = 8, endSilenceMs = 800) ?: return@launch
+            mic = Mic.PROCESSING
+            val a = try {
+                withContext(Dispatchers.Default) { Pron.compare(d.ref!!, phonemes!!.phones(audio)) }
+            } finally { mic = Mic.IDLE }
+            AppLog.i("pron", "Intento ${d.attempts.size + 1}: ${a.score} pts · oído: ${a.heard.joinToString("")}")
             d.attempts.add(a)
-            d.busy = false
             if (!d.finished) {
                 speaker?.say("es", "${a.score} puntos. Otra vez.")
                 return@launch
@@ -356,12 +439,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun drillAgain() { drill?.let { startDrill(it.target) } }
+    fun drillAgain() { drill?.let { drill = null; startDrill(it.target) } }
+
+    private fun releasePhonemes() {
+        val p = phonemes ?: return
+        phonemes = null
+        viewModelScope.launch(Dispatchers.Default + guard) {
+            p.release()
+            listener?.preload(profile.micLang)
+            AppLog.i("pron", "Modelo de fonemas liberado · ${AppLog.memory(getApplication())}")
+        }
+    }
 
     fun drillDone() {
         val d = drill ?: return
+        if (mic != Mic.IDLE) { listener?.stop() }
         drill = null
         stopSpeaking()
+        releasePhonemes()
         if (d.best < 0) return
         val a = d.attempts[d.best]
         send("(El alumno practicó la pronunciación de «${d.target}» 3 veces; mejor intento ${a.score}/100." +
@@ -461,7 +556,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun saveProfile() {
         val mins = ((System.currentTimeMillis() - sessionStart) / 60_000).toInt()
         val p = profile
-        viewModelScope.launch(Dispatchers.IO) { profileStore.save(p.copy(minutes = p.minutes + mins)) }
+        val text = runCatching { profileStore.encode(p.copy(minutes = p.minutes + mins)) }
+            .getOrElse { AppLog.e("perfil", "No se pudo preparar el guardado", it); return }
+        viewModelScope.launch(Dispatchers.IO + guard) { profileStore.write(text, p.name.isNotBlank()) }
     }
 
     override fun onCleared() {
